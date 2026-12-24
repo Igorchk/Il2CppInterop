@@ -140,8 +140,7 @@ internal unsafe class Il2CppDetourMethodPatcher : MethodPatcher
         var unmanagedTrampolineMethod = GenerateNativeToManagedTrampoline(managedHookedMethod).Generate();
 
         // Apply a detour from the unmanaged implementation to the patched harmony method
-        var unmanagedDelegateType = DelegateTypeFactory.instance.CreateDelegateType(unmanagedTrampolineMethod,
-            CallingConvention.Cdecl);
+        var unmanagedDelegateType = CreateUnmanagedDelegateType(unmanagedTrampolineMethod);
 
         var unmanagedDelegate = unmanagedTrampolineMethod.CreateDelegate(unmanagedDelegateType);
         DelegateCache.Add(unmanagedDelegate);
@@ -156,6 +155,20 @@ internal unsafe class Il2CppDetourMethodPatcher : MethodPatcher
         DetourCache.Add(detour);
 
         return managedHookedMethod;
+    }
+
+    private static Type CreateUnmanagedDelegateType(MethodInfo unmanagedTrampolineMethod)
+    {
+        var returnType = unmanagedTrampolineMethod.ReturnType;
+        var parameterTypes = unmanagedTrampolineMethod.GetParameters().Select(x => x.ParameterType).ToArray();
+
+        // Harmony's factory can only reference the emitted fixed-size structs by assembly name, which doesn't bind
+        if (TrampolineHelpers.UsesEmittedFixedSizeStruct(returnType, parameterTypes))
+        {
+            return TrampolineHelpers.GetFixedSizeStructDelegateType(returnType, parameterTypes);
+        }
+
+        return DelegateTypeFactory.instance.CreateDelegateType(unmanagedTrampolineMethod, CallingConvention.Cdecl);
     }
 
     /// <inheritdoc />
