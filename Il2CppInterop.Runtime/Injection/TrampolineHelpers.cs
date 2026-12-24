@@ -12,6 +12,7 @@ internal static class TrampolineHelpers
     private static AssemblyBuilder _fixedStructAssembly;
     private static ModuleBuilder _fixedStructModuleBuilder;
     private static readonly Dictionary<int, Type> _fixedStructCache = new();
+    private static readonly Dictionary<DelegateSignature, Type> _fixedStructDelegateCache = new();
 
     private static readonly Type[] _precompiledFixedStructs =
     {
@@ -44,6 +45,90 @@ internal static class TrampolineHelpers
 
         var type = tb.CreateType();
         return _fixedStructCache[size] = type;
+    }
+
+    /// <summary>
+    /// Whether a signature uses a fixed-size struct emitted into FixedSizeStructAssembly, directly or through a pointer
+    /// or byref. A delegate type for such a signature has to come from <see cref="GetFixedSizeStructDelegateType" />
+    /// </summary>
+    internal static bool UsesEmittedFixedSizeStruct(Type returnType, Type[] parameterTypes)
+    {
+        if (_fixedStructAssembly == null)
+            return false;
+
+        return IsEmittedFixedSizeStruct(returnType) || Array.Exists(parameterTypes, IsEmittedFixedSizeStruct);
+    }
+
+    private static bool IsEmittedFixedSizeStruct(Type type)
+    {
+        while (type.HasElementType)
+            type = type.GetElementType()!;
+
+        return type.Assembly == _fixedStructAssembly;
+    }
+
+    /// <summary>
+    /// A cdecl delegate type with the given signature, defined in FixedSizeStructAssembly next to the emitted structs.
+    /// A delegate type built in a separate in-memory assembly, as Harmony's DelegateTypeFactory does, references the
+    /// structs by assembly name, and the runtime refuses to bind that name to a run-only dynamic assembly. A type in the
+    /// same dynamic module references them by type handle instead
+    /// </summary>
+    internal static Type GetFixedSizeStructDelegateType(Type returnType, Type[] parameterTypes)
+    {
+        var signature = new DelegateSignature(returnType, parameterTypes);
+
+        lock (_fixedStructDelegateCache)
+        {
+            if (_fixedStructDelegateCache.TryGetValue(signature, out var result))
+            {
+                return result;
+            }
+
+            var tb = _fixedStructModuleBuilder.DefineType($"IL2CPPDetour_FixedSizeStructDelegate_{_fixedStructDelegateCache.Count}",
+                TypeAttributes.Sealed | TypeAttributes.Public, typeof(MulticastDelegate));
+            tb.SetCustomAttribute(new CustomAttributeBuilder(
+                typeof(UnmanagedFunctionPointerAttribute).GetConstructor(new[] { typeof(CallingConvention) })!,
+                new object[] { CallingConvention.Cdecl }));
+
+            tb.DefineConstructor(
+                MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName |
+                MethodAttributes.Public, CallingConventions.HasThis, new[] { typeof(object), typeof(IntPtr) })
+                .SetImplementationFlags(MethodImplAttributes.CodeTypeMask);
+
+            tb.DefineMethod("Invoke",
+                MethodAttributes.HideBySig | MethodAttributes.Virtual | MethodAttributes.NewSlot | MethodAttributes.Public,
+                CallingConventions.HasThis, returnType, parameterTypes)
+                .SetImplementationFlags(MethodImplAttributes.CodeTypeMask);
+
+            var type = tb.CreateType()!;
+            return _fixedStructDelegateCache[signature] = type;
+        }
+    }
+
+    private readonly struct DelegateSignature : IEquatable<DelegateSignature>
+    {
+        private readonly Type _returnType;
+        private readonly Type[] _parameterTypes;
+
+        public DelegateSignature(Type returnType, Type[] parameterTypes)
+        {
+            _returnType = returnType;
+            _parameterTypes = (Type[])parameterTypes.Clone();
+        }
+
+        public bool Equals(DelegateSignature other) =>
+            _returnType == other._returnType && _parameterTypes.AsSpan().SequenceEqual(other._parameterTypes);
+
+        public override bool Equals(object? obj) => obj is DelegateSignature other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hashCode = new HashCode();
+            hashCode.Add(_returnType);
+            foreach (var parameterType in _parameterTypes)
+                hashCode.Add(parameterType);
+            return hashCode.ToHashCode();
+        }
     }
 
     internal static bool IsArm64 => RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
